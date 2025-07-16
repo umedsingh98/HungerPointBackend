@@ -2,6 +2,7 @@ import userModel from "../models/userModel.js";
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import validator from 'validator';
+import orderModel from "../models/orderModel.js";
 
 const createToken = (id) => {
    return jwt.sign({id},process.env.JWT_SECRET);
@@ -46,7 +47,6 @@ export const signup = async (req, res) => {
 }
 
 export const login = async (req, res) => {
-
     const {email, password} = req.body;
     try {
         const user = await userModel.findOne({email});
@@ -58,9 +58,51 @@ export const login = async (req, res) => {
         if (!isMatch) {
             return res.json({success: false, message: "Incorrect password."});
         }
+
+        // Generate token and return success
+        const token = createToken(user._id);
+        res.json({success: true, message: "Login successful!", token});
+    }
+    catch (error) {
+        console.error(error);
+        res.json({success: false, message: "Error while logging in..."});
+    }
 }
-catch (error) {
-    console.error(error);
-    res.json({success: false, message: "Error while logging in..."});
-}
-}
+
+export const getProfile = async (req, res) => {
+    try {
+        const user = await userModel.findById(req.body.userId).select('-password');
+        if (!user) {
+            return res.json({ success: false, message: "User not found." });
+        }
+        res.json({ success: true, user });
+    } catch (error) {
+        res.json({ success: false, message: error.message });
+    }
+};
+
+export const updateProfile = async (req, res) => {
+    try {
+        const { name, address, phone, avatar } = req.body;
+        const user = await userModel.findByIdAndUpdate(
+            req.body.userId,
+            { name, address, phone, avatar },
+            { new: true, runValidators: true }
+        ).select('-password');
+        if (!user) {
+            return res.json({ success: false, message: "User not found." });
+        }
+        res.json({ success: true, message: "Profile updated successfully.", user });
+    } catch (error) {
+        res.json({ success: false, message: error.message });
+    }
+};
+
+export const getOrderHistory = async (req, res) => {
+    try {
+        const orders = await orderModel.find({ userId: req.body.userId }).sort({ date: -1 });
+        res.json({ success: true, orders });
+    } catch (error) {
+        res.json({ success: false, message: error.message });
+    }
+};
