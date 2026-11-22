@@ -5,9 +5,16 @@ const orderSchema = new mongoose.Schema({
     items: {type: Array, required: true},
     amount: {type: Number, required: true},
     address: {type: Object, required: true},
-    status: {type: String, default: 'Food Processing'},
+    status: {
+        type: String,
+        enum: ["Payment Pending", "Food Processing", "Confirmed", "Preparing", "Out for Delivery", "Delivered", "Cancellation Pending", "Cancelled"],
+        default: 'Food Processing'
+    },
     date: {type: Date, default: Date.now},
     paymentMethod: {type: String, enum: ["card", "cod"], default: "cod"},
+    paymentStatus: {type: String, enum: ["unpaid", "pending", "paid", "failed", "refunded", "simulated"], default: "unpaid"},
+    stripeSessionId: {type: String},
+    paymentIntentId: {type: String},
     payment: {type: Boolean, default: false},
 });
 

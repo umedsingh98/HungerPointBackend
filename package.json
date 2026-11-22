@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "start": "nodemon index.js",
-    "seed:demo": "node scripts/seedDemo.js"
+    "start:local": "node scripts/startLocal.js",
+    "seed:demo": "node scripts/seedDemo.js",
+    "seed:demo:local": "node scripts/seedDemoLocal.js"
   },
   "author": "",
   "license": "ISC",

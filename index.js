@@ -7,10 +7,14 @@ import 'dotenv/config'
 import cartRouter from './routes/cartRoute.js';
 import orderRouter from './routes/orderRoute.js';
 import contactRouter from './routes/contactRoute.js';
+import { stripeWebhook } from './controllers/orderController.js';
 
 //app config
 const app = express();
 const port = process.env.PORT || 4001;
+
+// Stripe validates the exact raw body when verifying webhook signatures.
+app.post("/api/order/webhook", express.raw({ type: "application/json" }), stripeWebhook);
 
 //middlewares
 app.use(express.json());

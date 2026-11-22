@@ -5,25 +5,29 @@ import validator from 'validator';
 import orderModel from "../models/orderModel.js";
 
 const createToken = (id) => {
-   return jwt.sign({id},process.env.JWT_SECRET);
+   return jwt.sign({id}, process.env.JWT_SECRET, { expiresIn: "7d" });
 }
 
 export const signup = async (req, res) => {
 
-    const {name, email, password} = req.body;
+    const {name, password} = req.body;
+    const email = typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
     try {
+        if (typeof name !== "string" || !name.trim() || typeof password !== "string") {
+            return res.status(400).json({ success: false, message: "Name, email, and password are required." });
+        }
         const exist = await userModel.findOne({email});
         if (exist) {
-            return res.json({success: false, message: "User Already Exist."});
+            return res.status(409).json({success: false, message: "User Already Exist."});
         }
 
         //Validating Email format & strong password
         if(!validator.isEmail(email)){
-            return res.json({success: false, message: "Please enter a valid email."});
+            return res.status(400).json({success: false, message: "Please enter a valid email."});
         }
 
-        if(password.length < 4){
-           return res.json({success: false, message: "Password must be at least 4 characters."});
+        if(password.length < 8){
+           return res.status(400).json({success: false, message: "Password must be at least 8 characters."});
         }
 
         //Hashing the password
@@ -42,21 +46,25 @@ export const signup = async (req, res) => {
 
     } catch (error) {
         console.error(error);
-        res.json({success: false, message: "Error saving user."});
+        res.status(500).json({success: false, message: "Error saving user."});
     }
 }
 
 export const login = async (req, res) => {
-    const {email, password} = req.body;
+    const {password} = req.body;
+    const email = typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
     try {
+        if (!email || typeof password !== "string" || !password) {
+            return res.status(400).json({ success: false, message: "Email and password are required." });
+        }
         const user = await userModel.findOne({email});
         if (!user) {
-            return res.json({success: false, message: "User not found."});
+            return res.status(401).json({success: false, message: "Invalid email or password."});
         }
         const isMatch = await bcrypt.compare(password, user.password);
 
         if (!isMatch) {
-            return res.json({success: false, message: "Incorrect password."});
+            return res.status(401).json({success: false, message: "Invalid email or password."});
         }
 
         // Generate token and return success
@@ -65,7 +73,7 @@ export const login = async (req, res) => {
     }
     catch (error) {
         console.error(error);
-        res.json({success: false, message: "Error while logging in..."});
+        res.status(500).json({success: false, message: "Error while logging in..."});
     }
 }
 
