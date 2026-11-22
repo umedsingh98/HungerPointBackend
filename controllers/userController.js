@@ -38,7 +38,7 @@ export const signup = async (req, res) => {
        const user = await newUser.save();
        
         const token = createToken(user._id);
-        res.json({success: true,message: "Registered Successfully!", token});
+        res.json({ success: true,message: "Registered Successfully!", token});
 
     } catch (error) {
         console.error(error);
@@ -61,7 +61,7 @@ export const login = async (req, res) => {
 
         // Generate token and return success
         const token = createToken(user._id);
-        res.json({success: true, message: "Login successful!", token});
+        res.json({ success: true, message: "Login successful!", token, role: user.role || "customer"});
     }
     catch (error) {
         console.error(error);

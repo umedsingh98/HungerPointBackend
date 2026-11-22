@@ -1,4 +1,4 @@
-import mongoose, { Model } from "mongoose";
+import mongoose from "mongoose";
 
 const userSchema = mongoose.Schema({
     name: { type: String, required: true },
@@ -7,7 +7,8 @@ const userSchema = mongoose.Schema({
     cartData: {type: Object, default:{}},
     address: { type: String },
     phone: { type: String },
-    avatar: { type: String }
+    avatar: { type: String },
+    role: { type: String, enum: ["customer", "admin"], default: "customer" }
 }, {minimize: false});
 
 

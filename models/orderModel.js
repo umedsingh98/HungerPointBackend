@@ -6,7 +6,8 @@ const orderSchema = new mongoose.Schema({
     amount: {type: Number, required: true},
     address: {type: Object, required: true},
     status: {type: String, default: 'Food Processing'},
-    date: {type: Date, default: Date.now()},
+    date: {type: Date, default: Date.now},
+    paymentMethod: {type: String, enum: ["card", "cod"], default: "cod"},
     payment: {type: Boolean, default: false},
 });
 
