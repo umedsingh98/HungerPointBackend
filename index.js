@@ -7,6 +7,7 @@ import 'dotenv/config'
 import cartRouter from './routes/cartRoute.js';
 import orderRouter from './routes/orderRoute.js';
 import contactRouter from './routes/contactRoute.js';
+import assistantRouter from './routes/assistantRoute.js';
 import { stripeWebhook } from './controllers/orderController.js';
 
 //app config
@@ -30,6 +31,7 @@ app.use("/api/user", userRouter); //to show image on /images route
 app.use("/api/cart", cartRouter);
 app.use("/api/order", orderRouter);
 app.use("/api/contact", contactRouter);
+app.use("/api/assistant", assistantRouter);
 app.get("/", (req, res) => {
     res.send(`HungerPoint Server is running on port ${port}`);
 });
