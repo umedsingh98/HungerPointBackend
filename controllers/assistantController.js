@@ -14,7 +14,7 @@ const chat = async (req, res) => {
         });
     }
 
-    const apiKey = process.env.OPENAI_API_KEY;
+    const apiKey = process.env.DEEPSEEK_API_KEY;
     if (!apiKey) {
         return res.status(503).json({
             success: false,
@@ -92,14 +92,15 @@ const chat = async (req, res) => {
             })))}`,
         ].join("\n");
 
-        const apiResponse = await fetch("https://api.openai.com/v1/chat/completions", {
+        const baseUrl = (process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com").replace(/\/$/, "");
+        const apiResponse = await fetch(`${baseUrl}/chat/completions`, {
             method: "POST",
             headers: {
                 Authorization: `Bearer ${apiKey}`,
                 "Content-Type": "application/json",
             },
             body: JSON.stringify({
-                model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+                model: process.env.DEEPSEEK_MODEL || "deepseek-chat",
                 temperature: 0.4,
                 max_tokens: 500,
                 response_format: { type: "json_object" },
@@ -113,7 +114,7 @@ const chat = async (req, res) => {
         });
 
         if (!apiResponse.ok) {
-            console.error("OpenAI assistant request failed with status:", apiResponse.status);
+            console.error("DeepSeek assistant request failed with status:", apiResponse.status);
             return res.status(502).json({
                 success: false,
                 message: "The assistant is temporarily unavailable. Please try again.",
@@ -123,12 +124,13 @@ const chat = async (req, res) => {
         const completion = await apiResponse.json();
         const content = completion.choices?.[0]?.message?.content;
         if (typeof content !== "string") {
-            throw new Error("OpenAI returned an empty assistant response.");
+            throw new Error("DeepSeek returned an empty assistant response.");
         }
 
-        const result = JSON.parse(content);
+        const jsonContent = content.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+        const result = JSON.parse(jsonContent);
         const reply = typeof result.reply === "string" ? result.reply.trim().slice(0, 1200) : "";
-        if (!reply) throw new Error("OpenAI returned an invalid assistant response.");
+        if (!reply) throw new Error("DeepSeek returned an invalid assistant response.");
 
         const suggestions = Array.isArray(result.suggestions) ? result.suggestions : [];
         const menuById = new Map(menu.map((food) => [food._id.toString(), food]));
