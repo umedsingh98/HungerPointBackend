@@ -1,20 +1,26 @@
-import mongoose from "mongoose";
 import foodModel from "../models/foodModel.js";
 
 const MAX_MESSAGE_LENGTH = 500;
 const MAX_CART_QUANTITY = 2;
+const MAX_CART_LINES = 100;
 const MAX_SUGGESTIONS = 8;
 const MAX_SUGGESTED_QUANTITY = 10;
 const MAX_MENU_ITEMS = 60; // items actually sent to the model
 const MENU_CANDIDATE_POOL = 300; // available items fetched before relevance ranking
 const MAX_REPLY_LENGTH = 1200;
+const MAX_HISTORY_TURNS = 8;
+const MODEL_MAX_TOKENS = 800; // Devanagari replies + 8 ObjectIds can exceed 500
+const UPSTREAM_TIMEOUT_MS = 20000;
 const LIMITS = { name: 100, category: 80, description: 500 };
 const DISPLAY_DESCRIPTION_LIMIT = 240;
+const OBJECT_ID_RE = /^[a-f\d]{24}$/i;
 
 const FALLBACK_REPLY =
   "Sorry, I couldn't understand that. Could you rephrase, or browse the menu directly?";
 const EMPTY_MENU_REPLY =
   "No dishes are available right now. Please check back soon.";
+const UNAVAILABLE_MESSAGE =
+  "The assistant is temporarily unavailable. Please try again.";
 
 // Static only. Menu, cart, history and customer text never go in here.
 const SYSTEM_PROMPT = [
@@ -43,16 +49,31 @@ const SYSTEM_PROMPT = [
   "Return exactly one raw JSON object. No markdown, no code fences, no text outside it:",
   '{"reply": string, "suggestions": [{"foodId": string, "quantity": integer}]}',
   "- reply: plain text, no markdown or HTML, at most 3 short sentences.",
-  "- suggestions: 0 to 3 dishes from <menu>, using their exact id, no duplicates.",
+  "- suggestions: 0 to 8 dishes from <menu>, using their exact id, no duplicates.",
   "- quantity: 1 unless the customer clearly asks for more; never above 10.",
   "- Use an empty suggestions array if no dish is relevant.",
 ].join("\n");
 
-// Strips control chars and < > (so data can't close the delimiter blocks), collapses
-// whitespace, and truncates by code point on a word boundary (adds "…" when cut).
+// Words that match too many dishes to be useful for ranking (English + Hinglish).
+const STOP_WORDS = new Set(
+  (
+    "the and for with you are can have has want need like please give show get some something any " +
+    "what which who how your our from that this about order menu food dish dishes eat add cart too " +
+    "mujhe chahiye kya hai hain koi kuch aur ko ke ki ka se mein main aap hum bhi nahi"
+  ).split(" "),
+);
+
+/* ----------------------------- text helpers ----------------------------- */
+
+// Strips control/invisible/bidi chars and < > (so data can't close the delimiter
+// blocks), collapses whitespace, and truncates by code point on a word boundary.
+// ZWJ/ZWNJ (U+200C/D) are deliberately kept: they are needed for Hindi and emoji.
 const cleanText = (value, max) => {
   const text = String(value ?? "")
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(
+      /[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g,
+      " ",
+    )
     .replace(/[<>]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -64,30 +85,94 @@ const cleanText = (value, max) => {
   return `${base.trimEnd()}…`;
 };
 
-const isOrderable = (food) =>
-  food.available !== false && Number(food.stock ?? 100) > 0;
+// Splits on anything that is not a letter, combining mark, or digit. \p{M} matters:
+// Devanagari vowel signs are marks, and splitting on them would shred Hindi words.
+const tokenize = (text) => [
+  ...new Set(
+    cleanText(text, MAX_MESSAGE_LENGTH * 3)
+      .toLowerCase()
+      .split(/[^\p{L}\p{M}\p{N}]+/u)
+      .filter((term) => term.length > 2 && !STOP_WORDS.has(term)),
+  ),
+];
 
-// If more than MAX_MENU_ITEMS are available, keep the ones most relevant to the message.
-const selectMenu = (pool, query) => {
-  if (pool.length <= MAX_MENU_ITEMS) return pool;
-  const terms = cleanText(query, 200)
-    .toLowerCase()
-    .split(" ")
-    .filter((term) => term.length > 2);
-  return pool
-    .map((food, index) => {
-      const haystack =
-        `${food.name} ${food.category} ${food.description}`.toLowerCase();
-      const score = terms.reduce(
-        (n, term) => n + (haystack.includes(term) ? 1 : 0),
-        0,
-      );
-      return { food, index, score };
-    })
+/* ----------------------------- menu helpers ----------------------------- */
+
+// Missing/null stock means "not tracked" = unlimited (still capped by MAX_SUGGESTED_QUANTITY).
+const stockOf = (food) => (food.stock == null ? Infinity : Number(food.stock));
+const isOrderable = (food) =>
+  food.available !== false &&
+  stockOf(food) > 0 &&
+  Number.isFinite(Number(food.price));
+
+// Clean once, lowercase once; reused for ranking, the prompt, and (via id) validation.
+const toMenuItem = (food) => {
+  const name = cleanText(food.name, LIMITS.name);
+  const category = cleanText(food.category, LIMITS.category);
+  const description = cleanText(food.description, LIMITS.description);
+  return {
+    id: food._id.toString(),
+    name,
+    description,
+    category,
+    price: Number(food.price),
+    _name: name.toLowerCase(),
+    _category: category.toLowerCase(),
+    _description: description.toLowerCase(),
+  };
+};
+
+const forModel = ({ id, name, description, category, price }) => ({
+  id,
+  name,
+  description,
+  category,
+  price,
+});
+
+// Keeps at most MAX_MENU_ITEMS: pinned (cart) items and keyword matches first
+// (name > category > description), then fills the rest round-robin across
+// categories so a vague message still sees a varied menu, not just A–Z.
+const rankMenu = (items, terms, pinnedIds) => {
+  if (items.length <= MAX_MENU_ITEMS) return items;
+
+  const scored = items.map((item, index) => {
+    let score = pinnedIds.has(item.id) ? 1000 : 0;
+    for (const term of terms) {
+      if (item._name.includes(term)) score += 3;
+      if (item._category.includes(term)) score += 2;
+      if (item._description.includes(term)) score += 1;
+    }
+    return { item, index, score };
+  });
+
+  const selected = scored
+    .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score || a.index - b.index)
     .slice(0, MAX_MENU_ITEMS)
-    .map((entry) => entry.food);
+    .map((entry) => entry.item);
+
+  if (selected.length < MAX_MENU_ITEMS) {
+    const taken = new Set(selected.map((item) => item.id));
+    const buckets = new Map();
+    for (const { item } of scored) {
+      if (taken.has(item.id)) continue;
+      if (!buckets.has(item.category)) buckets.set(item.category, []);
+      buckets.get(item.category).push(item);
+    }
+    const queues = [...buckets.values()];
+    while (selected.length < MAX_MENU_ITEMS && queues.some((q) => q.length)) {
+      for (const queue of queues) {
+        if (queue.length && selected.length < MAX_MENU_ITEMS) {
+          selected.push(queue.shift());
+        }
+      }
+    }
+  }
+  return selected;
 };
+
+/* ----------------------------- input parsing ---------------------------- */
 
 // Tolerates code fences or stray text around the JSON; returns null if unparseable.
 const parseModelJson = (content) => {
@@ -100,7 +185,9 @@ const parseModelJson = (content) => {
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === "object") return parsed;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
     } catch {
       // try next candidate
     }
@@ -108,28 +195,29 @@ const parseModelJson = (content) => {
   return null;
 };
 
+// Validates client cart, clamps (not drops) quantities, merges duplicate ids.
+// Ids are normalised to lowercase 24-hex: mongoose's ObjectId.isValid also accepts
+// any 12-char string and uppercase hex, which never match _id.toString() later.
 const buildCart = async (rawCart) => {
   if (!Array.isArray(rawCart)) return [];
 
-  // Validate and merge duplicate foodIds so quantities are summed, not overwritten.
   const merged = new Map();
-  for (const item of rawCart.slice(0, 100)) {
+  for (const item of rawCart.slice(0, MAX_CART_LINES)) {
+    const foodId =
+      typeof item?.foodId === "string" ? item.foodId.trim().toLowerCase() : "";
+    const quantity = ["number", "string"].includes(typeof item?.quantity)
+      ? Number(item.quantity)
+      : NaN;
     if (
-      !item ||
-      typeof item.foodId !== "string" ||
-      !mongoose.Types.ObjectId.isValid(item.foodId) ||
-      !Number.isInteger(Number(item.quantity)) ||
-      Number(item.quantity) <= 0 ||
-      Number(item.quantity) > MAX_CART_QUANTITY
+      !OBJECT_ID_RE.test(foodId) ||
+      !Number.isInteger(quantity) ||
+      quantity < 1
     ) {
       continue;
     }
     merged.set(
-      item.foodId,
-      Math.min(
-        (merged.get(item.foodId) || 0) + Number(item.quantity),
-        MAX_CART_QUANTITY,
-      ),
+      foodId,
+      Math.min((merged.get(foodId) || 0) + quantity, MAX_CART_QUANTITY),
     );
   }
   if (!merged.size) return [];
@@ -144,6 +232,38 @@ const buildCart = async (rawCart) => {
     quantity: merged.get(food._id.toString()),
   }));
 };
+
+// Client-supplied history is forgeable, so it is passed as data, never as chat roles.
+const buildHistory = (rawHistory) => {
+  if (!Array.isArray(rawHistory)) return { text: "none", recentUserText: "" };
+
+  const turns = rawHistory
+    .slice(-MAX_HISTORY_TURNS * 2) // bound work before filtering
+    .filter(
+      (entry) =>
+        entry &&
+        (entry.role === "user" || entry.role === "assistant") &&
+        typeof entry.content === "string",
+    )
+    .slice(-MAX_HISTORY_TURNS)
+    .map((entry) => ({
+      role: entry.role,
+      content: cleanText(entry.content, MAX_MESSAGE_LENGTH),
+    }))
+    .filter((turn) => turn.content);
+
+  return {
+    text: turns.map((t) => `${t.role}: ${t.content}`).join("\n") || "none",
+    // Lets follow-ups like "yes, add that" still rank the dish from the prior turn.
+    recentUserText: turns
+      .filter((t) => t.role === "user")
+      .slice(-2)
+      .map((t) => t.content)
+      .join(" "),
+  };
+};
+
+/* -------------------------------- handler ------------------------------- */
 
 const chat = async (req, res) => {
   const body = req.body && typeof req.body === "object" ? req.body : {};
@@ -167,6 +287,7 @@ const chat = async (req, res) => {
   try {
     const [candidates, cart] = await Promise.all([
       // Filter availability in the query so unavailable dishes never use up the limit.
+      // Suggested index: { available: 1, stock: 1, name: 1 }
       foodModel
         .find({
           available: { $ne: false },
@@ -179,7 +300,13 @@ const chat = async (req, res) => {
       buildCart(body.cart),
     ]);
 
-    const availableMenu = candidates.filter(isOrderable);
+    if (candidates.length >= MENU_CANDIDATE_POOL) {
+      console.warn(
+        `Assistant menu pool hit its ${MENU_CANDIDATE_POOL}-item cap; later dishes (A–Z) are invisible to the assistant. Consider a $text index.`,
+      );
+    }
+
+    const availableMenu = candidates.filter(isOrderable).map(toMenuItem);
     if (!availableMenu.length) {
       return res.json({
         success: true,
@@ -189,39 +316,21 @@ const chat = async (req, res) => {
     }
 
     const customerMessage = cleanText(message, MAX_MESSAGE_LENGTH);
-    const menuForModel = selectMenu(availableMenu, customerMessage).map(
-      (food) => ({
-        id: food._id.toString(),
-        name: cleanText(food.name, LIMITS.name),
-        description: cleanText(food.description, LIMITS.description),
-        category: cleanText(food.category, LIMITS.category),
-        price: Number(food.price),
-      }),
-    );
-
-    const cartSummary = cart.length
-      ? cart.map((item) => `${item.quantity} x ${item.name}`).join(", ")
-      : "empty";
+    const history = buildHistory(body.history);
     const cartQuantities = new Map(
       cart.map((item) => [item.foodId, item.quantity]),
     );
 
-    // Client-supplied history is forgeable, so it goes in as data, not as chat roles.
-    const historyText = Array.isArray(body.history)
-      ? body.history
-          .filter(
-            (entry) =>
-              entry &&
-              ["user", "assistant"].includes(entry.role) &&
-              typeof entry.content === "string",
-          )
-          .slice(-8)
-          .map(
-            (entry) =>
-              `${entry.role}: ${cleanText(entry.content, MAX_MESSAGE_LENGTH)}`,
-          )
-          .join("\n")
-      : "";
+    const menuForModel = rankMenu(
+      availableMenu,
+      tokenize(`${customerMessage} ${history.recentUserText}`),
+      new Set(cartQuantities.keys()),
+    ).map(forModel);
+    const shownIds = new Set(menuForModel.map((item) => item.id));
+
+    const cartSummary = cart.length
+      ? cart.map((item) => `${item.quantity} x ${item.name}`).join(", ")
+      : "empty";
 
     const userContent = [
       "<menu>",
@@ -231,7 +340,7 @@ const chat = async (req, res) => {
       cartSummary,
       "</cart>",
       "<history>",
-      historyText || "none",
+      history.text,
       "</history>",
       "<customer_message>",
       customerMessage,
@@ -250,14 +359,14 @@ const chat = async (req, res) => {
       body: JSON.stringify({
         model: process.env.DEEPSEEK_MODEL || "deepseek-chat",
         temperature: 0.4,
-        max_tokens: 500,
+        max_tokens: MODEL_MAX_TOKENS,
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
           { role: "user", content: userContent },
         ],
       }),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
 
     if (!apiResponse.ok) {
@@ -265,15 +374,17 @@ const chat = async (req, res) => {
         "DeepSeek assistant request failed with status:",
         apiResponse.status,
       );
-      return res.status(502).json({
-        success: false,
-        message: "The assistant is temporarily unavailable. Please try again.",
-      });
+      return res
+        .status(502)
+        .json({ success: false, message: UNAVAILABLE_MESSAGE });
     }
 
     const completion = await apiResponse.json();
-    const content = completion.choices?.[0]?.message?.content;
-    const result = parseModelJson(content);
+    const choice = completion.choices?.[0];
+    if (choice?.finish_reason === "length") {
+      console.warn("DeepSeek response was truncated by max_tokens.");
+    }
+    const result = parseModelJson(choice?.message?.content);
 
     // Bad model output is not a server failure: return a friendly fallback.
     const reply =
@@ -291,234 +402,67 @@ const chat = async (req, res) => {
       });
     }
 
-    // Never trust model output: validate ids, dedupe, stock, and clamp quantity.
-    const menuById = new Map(
-      availableMenu.map((food) => [food._id.toString(), food]),
-    );
-    const validatedSuggestions = [];
-    const seen = new Set();
+    // Never trust model output. Step 1: keep only ids the model was actually shown,
+    // dedupe, and clamp the requested quantity.
+    const requested = new Map();
     for (const suggestion of Array.isArray(result.suggestions)
       ? result.suggestions
       : []) {
       const foodId =
-        typeof suggestion?.foodId === "string" ? suggestion.foodId : "";
-      const food = menuById.get(foodId);
-      if (!food || seen.has(foodId)) continue;
+        typeof suggestion?.foodId === "string" ? suggestion.foodId.trim() : "";
+      if (!shownIds.has(foodId) || requested.has(foodId)) continue;
 
-      const remainingStock =
-        Number(food.stock ?? 100) - (cartQuantities.get(foodId) || 0);
-      if (remainingStock < 1) continue;
-
-      const requested = Math.trunc(Number(suggestion?.quantity));
-      const quantity = Math.min(
-        Number.isFinite(requested) ? Math.max(requested, 1) : 1,
-        MAX_SUGGESTED_QUANTITY,
-        remainingStock,
+      const qty = Math.trunc(Number(suggestion?.quantity));
+      requested.set(
+        foodId,
+        Number.isFinite(qty)
+          ? Math.min(Math.max(qty, 1), MAX_SUGGESTED_QUANTITY)
+          : 1,
       );
+      if (requested.size >= MAX_SUGGESTIONS) break;
+    }
 
-      seen.add(foodId);
-      validatedSuggestions.push({
+    // Step 2: the LLM call can take up to 20s, so re-check availability/stock/price
+    // against fresh data instead of the snapshot taken before the call.
+    const fresh = requested.size
+      ? await foodModel
+          .find({ _id: { $in: [...requested.keys()] } })
+          .select("name description price stock available")
+          .lean()
+      : [];
+    const freshById = new Map(fresh.map((f) => [f._id.toString(), f]));
+
+    const suggestions = [];
+    for (const [foodId, quantity] of requested) {
+      const food = freshById.get(foodId);
+      if (!food || !isOrderable(food)) continue;
+
+      const remaining = stockOf(food) - (cartQuantities.get(foodId) || 0);
+      if (remaining < 1) continue;
+
+      suggestions.push({
         foodId,
         name: cleanText(food.name, LIMITS.name),
         description: cleanText(food.description, DISPLAY_DESCRIPTION_LIMIT),
-        price: food.price,
-        quantity,
+        price: Number(food.price),
+        quantity: Math.min(quantity, remaining),
       });
-      if (validatedSuggestions.length >= MAX_SUGGESTIONS) break;
     }
 
-    return res.json({
-      success: true,
-      reply,
-      suggestions: validatedSuggestions,
-    });
+    return res.json({ success: true, reply, suggestions });
   } catch (error) {
+    if (error?.name === "TimeoutError") {
+      console.error("DeepSeek assistant request timed out.");
+      return res.status(504).json({
+        success: false,
+        message: "The assistant took too long to respond. Please try again.",
+      });
+    }
     console.error("Failed to process assistant chat:", error);
-    return res.status(502).json({
-      success: false,
-      message: "The assistant is temporarily unavailable. Please try again.",
-    });
+    return res
+      .status(502)
+      .json({ success: false, message: UNAVAILABLE_MESSAGE });
   }
 };
 
 export { chat };
-
-//----------------------------------------------------------------------------------------------------------
-
-// import mongoose from "mongoose";
-// import foodModel from "../models/foodModel.js";
-
-// const MAX_MESSAGE_LENGTH = 500;
-// const MAX_CART_QUANTITY = 99;
-
-// const chat = async (req, res) => {
-//     const body = req.body && typeof req.body === "object" ? req.body : {};
-//     const message = typeof body.message === "string" ? body.message.trim() : "";
-//     if (!message || message.length > MAX_MESSAGE_LENGTH) {
-//         return res.status(400).json({
-//             success: false,
-//             message: `Message must be between 1 and ${MAX_MESSAGE_LENGTH} characters.`,
-//         });
-//     }
-
-//     const apiKey = process.env.DEEPSEEK_API_KEY;
-//     if (!apiKey) {
-//         return res.status(503).json({
-//             success: false,
-//             message: "The AI assistant is not configured yet. Please try again later.",
-//         });
-//     }
-
-//     try {
-//         const [menu, cart] = await Promise.all([
-//             foodModel.find({})
-//                 .select("name description price category stock available")
-//                 .sort({ name: 1 })
-//                 .limit(60)
-//                 .lean(),
-//             (async () => {
-//                 if (!Array.isArray(body.cart)) return [];
-//                 const requestedCart = body.cart
-//                     .filter((item) =>
-//                         item &&
-//                         typeof item.foodId === "string" &&
-//                         mongoose.Types.ObjectId.isValid(item.foodId) &&
-//                         Number.isInteger(Number(item.quantity)) &&
-//                         Number(item.quantity) > 0 &&
-//                         Number(item.quantity) <= MAX_CART_QUANTITY
-//                     )
-//                     .slice(0, 100);
-//                 if (!requestedCart.length) return [];
-//                 const ids = requestedCart.map((item) => item.foodId);
-//                 const foods = await foodModel.find({ _id: { $in: ids } }).select("name").lean();
-//                 const names = new Map(foods.map((food) => [food._id.toString(), food.name]));
-//                 return requestedCart
-//                     .filter((item) => names.has(item.foodId))
-//                     .map((item) => ({
-//                         foodId: item.foodId,
-//                         name: names.get(item.foodId),
-//                         quantity: Number(item.quantity),
-//                     }));
-//             })(),
-//         ]);
-
-//         const availableMenu = menu.filter((food) => food.available !== false && Number(food.stock ?? 100) > 0);
-//         const history = Array.isArray(body.history)
-//             ? body.history
-//                 .filter((entry) =>
-//                     entry &&
-//                     ["user", "assistant"].includes(entry.role) &&
-//                     typeof entry.content === "string"
-//                 )
-//                 .slice(-8)
-//                 .map((entry) => ({ role: entry.role, content: entry.content.slice(0, MAX_MESSAGE_LENGTH) }))
-//             : [];
-//         const cartSummary = cart.length
-//             ? cart.map((item) => `${item.quantity} x ${item.name}`).join(", ")
-//             : "empty";
-//         const cartQuantities = new Map(cart.map((item) => [item.foodId, item.quantity]));
-
-//         const systemPrompt = [
-//             "You are HungerPoint's friendly food ordering assistant.",
-//             "Use only the supplied menu and never invent ingredients, dietary facts, prices, availability, delivery estimates, or policies.",
-//             "If asked about dietary needs or allergens, explain that the menu data may not confirm them and recommend contacting the restaurant.",
-//             "You may recommend dishes, answer menu questions, and guide the customer to the cart.",
-//             "Never place, claim to place, or confirm an order. Customers must review checkout and submit it themselves.",
-//             "Return a JSON object with exactly these fields: reply (a concise, helpful string) and suggestions (an array of objects with foodId and quantity).",
-//             "Suggest up to three available dishes when relevant. Only suggest dishes from the supplied menu, using their exact id.",
-//             "Suggestions are only recommendations; the customer must click Add to cart for each one.",
-//             "Use quantity 1 unless the customer clearly requests a different quantity, and never exceed 10.",
-//             "If no menu item is relevant, return an empty suggestions array.",
-//             `Cart: ${cartSummary}.`,
-//             `Available menu: ${JSON.stringify(availableMenu.map((food) => ({
-//                 id: food._id.toString(),
-//                 name: food.name.slice(0, 100),
-//                 description: food.description.slice(0, 240),
-//                 category: food.category.slice(0, 80),
-//                 price: food.price,
-//             })))}`,
-//         ].join("\n");
-
-//         const baseUrl = (process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com").replace(/\/$/, "");
-//         const apiResponse = await fetch(`${baseUrl}/chat/completions`, {
-//             method: "POST",
-//             headers: {
-//                 Authorization: `Bearer ${apiKey}`,
-//                 "Content-Type": "application/json",
-//             },
-//             body: JSON.stringify({
-//                 model: process.env.DEEPSEEK_MODEL || "deepseek-chat",
-//                 temperature: 0.4,
-//                 max_tokens: 500,
-//                 response_format: { type: "json_object" },
-//                 messages: [
-//                     { role: "system", content: systemPrompt },
-//                     ...history,
-//                     { role: "user", content: message },
-//                 ],
-//             }),
-//             signal: AbortSignal.timeout(20000),
-//         });
-
-//         if (!apiResponse.ok) {
-//             console.error("DeepSeek assistant request failed with status:", apiResponse.status);
-//             return res.status(502).json({
-//                 success: false,
-//                 message: "The assistant is temporarily unavailable. Please try again.",
-//             });
-//         }
-
-//         const completion = await apiResponse.json();
-//         const content = completion.choices?.[0]?.message?.content;
-//         if (typeof content !== "string") {
-//             throw new Error("DeepSeek returned an empty assistant response.");
-//         }
-
-//         const jsonContent = content.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-//         const result = JSON.parse(jsonContent);
-//         const reply = typeof result.reply === "string" ? result.reply.trim().slice(0, 1200) : "";
-//         if (!reply) throw new Error("DeepSeek returned an invalid assistant response.");
-
-//         const suggestions = Array.isArray(result.suggestions) ? result.suggestions : [];
-//         const menuById = new Map(menu.map((food) => [food._id.toString(), food]));
-//         const validatedSuggestions = [];
-//         const seen = new Set();
-//         for (const suggestion of suggestions.slice(0, 3)) {
-//             const foodId = typeof suggestion?.foodId === "string" ? suggestion.foodId : "";
-//             const food = menuById.get(foodId);
-//             const quantity = Number(suggestion?.quantity);
-//             const remainingStock = food
-//                 ? Number(food.stock ?? 100) - (cartQuantities.get(foodId) || 0)
-//                 : 0;
-//             if (
-//                 !food ||
-//                 seen.has(foodId) ||
-//                 food.available === false ||
-//                 remainingStock < 1 ||
-//                 !Number.isInteger(quantity) ||
-//                 quantity < 1 ||
-//                 quantity > 10
-//             ) {
-//                 continue;
-//             }
-//             seen.add(foodId);
-//             validatedSuggestions.push({
-//                 foodId,
-//                 name: food.name.slice(0, 100),
-//                 description: food.description.slice(0, 240),
-//                 price: food.price,
-//                 quantity: Math.min(quantity, remainingStock),
-//             });
-//         }
-
-//         return res.json({ success: true, reply, suggestions: validatedSuggestions });
-//     } catch (error) {
-//         console.error("Failed to process assistant chat:", error);
-//         return res.status(502).json({
-//             success: false,
-//             message: "The assistant is temporarily unavailable. Please try again.",
-//         });
-//     }
-// };
-
-// export { chat };
