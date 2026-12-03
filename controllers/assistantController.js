@@ -2,8 +2,8 @@ import mongoose from "mongoose";
 import foodModel from "../models/foodModel.js";
 
 const MAX_MESSAGE_LENGTH = 500;
-const MAX_CART_QUANTITY = 99;
-const MAX_SUGGESTIONS = 3;
+const MAX_CART_QUANTITY = 2;
+const MAX_SUGGESTIONS = 10;
 const MAX_SUGGESTED_QUANTITY = 10;
 const MAX_MENU_ITEMS = 60; // items actually sent to the model
 const MENU_CANDIDATE_POOL = 300; // available items fetched before relevance ranking
