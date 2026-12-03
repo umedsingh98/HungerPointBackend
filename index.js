@@ -12,7 +12,7 @@ import { stripeWebhook } from './controllers/orderController.js';
 
 //app config
 const app = express();
-const port = process.env.PORT || 4001;
+const port = 4001 || process.env.PORT;
 
 // Stripe validates the exact raw body when verifying webhook signatures.
 app.post("/api/order/webhook", express.raw({ type: "application/json" }), stripeWebhook);
